@@ -676,3 +676,279 @@ def test_expanded_dubbing_crew_roles_and_edition_studios(pg_env: None) -> None:
             (ed_id,),
         ).fetchone()["n"]
     assert remaining == 0
+
+
+def test_migration_013_international_dubbing_entities_and_idempotency(pg_env: None) -> None:
+    """Verify migration 013 macro-regions, character aliases, original actors, episodes, roles, and idempotency."""
+    with transaction() as conn:
+        # 1. UN M.49 macro-region ('419'), distribution_channel, and dubbing_method
+        series_id = conn.execute(
+            """
+            INSERT INTO public.media_sources (original_title, media_type, release_year, original_lang, country_code)
+            VALUES ('Desperate Housewives', 'tv_series', 2004, 'en', 'US')
+            RETURNING id
+            """
+        ).fetchone()["id"]
+
+        ed_latam = conn.execute(
+            """
+            INSERT INTO public.dubbing_editions (
+                media_source_id, lang_code, region_code, edition_type,
+                edition_label, distribution_channel, dubbing_method
+            )
+            VALUES (%s, 'es', '419', 'dub', 'Latin American Spanish', 'streaming', 'human')
+            RETURNING id
+            """,
+            (series_id,),
+        ).fetchone()["id"]
+        conn.execute(
+            """
+            INSERT INTO public.dubbing_editions (
+                media_source_id, lang_code, edition_type, distribution_channel, dubbing_method
+            )
+            VALUES (%s, 'pl', 'voice_over', 'streaming', 'ai_assisted')
+            """,
+            (series_id,),
+        )
+        ed_pl = conn.execute(
+            "SELECT id FROM public.dubbing_editions WHERE media_source_id = %s AND lang_code = 'pl'",
+            (series_id,),
+        ).fetchone()["id"]
+
+        # 2. character_aliases (localized / short / credit variants)
+        ch_bree = conn.execute(
+            "INSERT INTO public.characters (name, media_source_id, gender) VALUES ('Bree Van de Kamp', %s, 'female') RETURNING id",
+            (series_id,),
+        ).fetchone()["id"]
+        ca_1 = conn.execute(
+            """
+            INSERT INTO public.character_aliases (character_id, alias_name, alias_type, locale, is_primary, source)
+            VALUES (%s, 'Bree', 'short_name', 'es-419', TRUE, 'end_credits')
+            RETURNING id
+            """,
+            (ch_bree,),
+        ).fetchone()["id"]
+        conn.execute(
+            """
+            INSERT INTO public.character_aliases (character_id, alias_name, alias_type, locale, is_primary, source)
+            VALUES (%s, 'Bree van de Kamp', 'credit_variant', 'es-ES', TRUE, 'end_credits')
+            """,
+            (ch_bree,),
+        )
+
+        # 3. original_actors ('ac...') + media_original_cast + dubbing_credits linkage
+        sp_dub = conn.execute(
+            "INSERT INTO public.speakers (display_name, sort_name) VALUES ('Franca D''Amato', 'D''Amato, Franca') RETURNING id"
+        ).fetchone()["id"]
+        sp_lektor = conn.execute(
+            "INSERT INTO public.speakers (display_name, sort_name) VALUES ('Andrzej Leszczynski', 'Leszczynski, Andrzej') RETURNING id"
+        ).fetchone()["id"]
+        actor_marcia = conn.execute(
+            """
+            INSERT INTO public.original_actors (display_name, sort_name, country_code, wikidata_qid, imdb_nconst)
+            VALUES ('Marcia Cross', 'Cross, Marcia', 'US', 'Q189549', 'nm0189220')
+            RETURNING id, public_id
+            """
+        ).fetchone()
+        assert actor_marcia["public_id"] == "ac0000001"
+
+        moc_id = conn.execute(
+            """
+            INSERT INTO public.media_original_cast (
+                media_source_id, original_actor_id, character_id, billing_section, credit_order, source
+            )
+            VALUES (%s, %s, %s, 'Starring', 3, 'end_credits')
+            RETURNING id
+            """,
+            (series_id, actor_marcia["id"], ch_bree),
+        ).fetchone()["id"]
+
+        # 4. media_episodes ('ep...') + media_episode_titles + per-episode dubbing_credits
+        ep1 = conn.execute(
+            """
+            INSERT INTO public.media_episodes (
+                media_source_id, season_number, episode_number, episode_code, original_title, air_year
+            )
+            VALUES (%s, 1, 1, 'S01E01', 'Pilot', 2004)
+            RETURNING id, public_id
+            """,
+            (series_id,),
+        ).fetchone()
+        ep2 = conn.execute(
+            """
+            INSERT INTO public.media_episodes (
+                media_source_id, season_number, episode_number, episode_code, original_title, air_year
+            )
+            VALUES (%s, 1, 2, 'S01E02', 'Ah, But Underneath', 2004)
+            RETURNING id, public_id
+            """,
+            (series_id,),
+        ).fetchone()
+        assert ep1["public_id"] == "ep0000001"
+        assert ep2["public_id"] == "ep0000002"
+
+        ept_id = conn.execute(
+            """
+            INSERT INTO public.media_episode_titles (episode_id, lang_code, region_code, localized_title, source)
+            VALUES (%s, 'it', NULL, 'Pilota', 'end_credits')
+            RETURNING id
+            """,
+            (ep1["id"],),
+        ).fetchone()["id"]
+        conn.execute(
+            """
+            INSERT INTO public.media_episode_titles (episode_id, lang_code, region_code, localized_title, source)
+            VALUES (%s, 'es', '419', 'Piloto', 'end_credits')
+            """,
+            (ep1["id"],),
+        )
+
+        # Two distinct episodes for same (edition, speaker, character) succeed when episode_id differs
+        conn.execute(
+            """
+            INSERT INTO public.dubbing_credits (
+                dubbing_edition_id, speaker_id, character_id, original_actor_id, episode_id,
+                role_type, is_credited, credit_order, source
+            )
+            VALUES
+                (%s, %s, %s, %s, %s, 'voice', TRUE, 3, 'end_credits'),
+                (%s, %s, %s, %s, %s, 'voice', TRUE, 3, 'end_credits')
+            """,
+            (
+                ed_latam, sp_dub, ch_bree, actor_marcia["id"], ep1["id"],
+                ed_latam, sp_dub, ch_bree, actor_marcia["id"], ep2["id"],
+            ),
+        )
+
+        # 5. All 7 new dubbing_credits role_types + 4 new dubbing_edition_studios role_types
+        for order_idx, role in enumerate(
+            (
+                "lector",
+                "lip_sync_adapter",
+                "vocal_coach",
+                "dialect_coach",
+                "quality_control",
+                "audio_describer",
+                "audio_description_writer",
+            ),
+            start=1,
+        ):
+            conn.execute(
+                """
+                INSERT INTO public.dubbing_credits (
+                    dubbing_edition_id, speaker_id, role_type, is_credited, credit_order, source
+                )
+                VALUES (%s, %s, %s, TRUE, %s, 'end_credits')
+                """,
+                (ed_pl, sp_lektor, role, order_idx),
+            )
+
+        st_iyuno = conn.execute("INSERT INTO public.studios (name) VALUES ('Iyuno') RETURNING id").fetchone()["id"]
+        st_disney = conn.execute("INSERT INTO public.studios (name) VALUES ('Disney+') RETURNING id").fetchone()["id"]
+        for s_id, s_role in (
+            (st_iyuno, "localization_vendor"),
+            (st_disney, "commissioning_client"),
+            (st_iyuno, "music_studio"),
+            (st_iyuno, "casting_agency"),
+        ):
+            conn.execute(
+                "INSERT INTO public.dubbing_edition_studios (dubbing_edition_id, studio_id, role_type) VALUES (%s, %s, %s)",
+                (ed_latam, s_id, s_role),
+            )
+
+        # 6. Provenance & audit_log accept all 5 new entity_table values
+        contrib_id = conn.execute(
+            "INSERT INTO public.contributors (display_handle, accepted_cc_by_sa_4_0) VALUES ('ocr_curator', TRUE) RETURNING id"
+        ).fetchone()["id"]
+        for tbl, eid in (
+            ("character_aliases", ca_1),
+            ("original_actors", actor_marcia["id"]),
+            ("media_original_cast", moc_id),
+            ("media_episodes", ep1["id"]),
+            ("media_episode_titles", ept_id),
+        ):
+            prov_id = conn.execute(
+                """
+                INSERT INTO public.provenance_records (
+                    entity_table, entity_id, source_type, source_license,
+                    attribution_text, distribution_edition, contributor_id
+                )
+                VALUES (%s, %s, 'end_credits', 'CC-BY-SA-4.0', 'Verified end credits', 'Streaming HD', %s)
+                RETURNING id
+                """,
+                (tbl, eid, contrib_id),
+            ).fetchone()["id"]
+            conn.execute(
+                "INSERT INTO public.audit_log (entity_table, entity_id, action, changed_data, provenance_id) VALUES (%s, %s, 'INSERT', '{}'::jsonb, %s)",
+                (tbl, eid, prov_id),
+            )
+
+    # Check violations on new constraints
+    bad_statements = [
+        ("INSERT INTO public.dubbing_editions (media_source_id, lang_code, region_code, edition_type) VALUES (%s, 'es', '12', 'dub')", (series_id,)),
+        ("INSERT INTO public.dubbing_editions (media_source_id, lang_code, distribution_channel, edition_type) VALUES (%s, 'fr', 'pirate_cam', 'dub')", (series_id,)),
+        ("INSERT INTO public.dubbing_editions (media_source_id, lang_code, dubbing_method, edition_type) VALUES (%s, 'de', 'deepfake', 'dub')", (series_id,)),
+        ("INSERT INTO public.character_aliases (character_id, alias_name, locale) VALUES (%s, 'X', 'INVALID')", (ch_bree,)),
+        ("INSERT INTO public.media_episodes (media_source_id, season_number, episode_number) VALUES (%s, -1, 1)", (series_id,)),
+        ("INSERT INTO public.dubbing_credits (dubbing_edition_id, speaker_id, role_type, credit_order) VALUES (%s, %s, 'voice', 0)", (ed_latam, sp_dub)),
+    ]
+    for sql, params in bad_statements:
+        with pytest.raises(psycopg.errors.CheckViolation):
+            with transaction() as conn:
+                conn.execute(sql, params)
+
+    # Unique violations for duplicate episode_id credit, character alias, and episode number
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO public.dubbing_credits (
+                    dubbing_edition_id, speaker_id, character_id, original_actor_id, episode_id, role_type
+                )
+                VALUES (%s, %s, %s, %s, %s, 'voice')
+                """,
+                (ed_latam, sp_dub, ch_bree, actor_marcia["id"], ep1["id"]),
+            )
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with transaction() as conn:
+            conn.execute(
+                "INSERT INTO public.character_aliases (character_id, alias_name, locale) VALUES (%s, ' bree ', 'es-419')",
+                (ch_bree,),
+            )
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with transaction() as conn:
+            conn.execute(
+                "INSERT INTO public.media_episodes (media_source_id, season_number, episode_number) VALUES (%s, 1, 1)",
+                (series_id,),
+            )
+
+    # ON DELETE SET NULL on original_actor_id and episode_id
+    with transaction() as conn:
+        conn.execute("DELETE FROM public.original_actors WHERE id = %s", (actor_marcia["id"],))
+        conn.execute("DELETE FROM public.media_episodes WHERE id = %s", (ep1["id"],))
+        row = conn.execute(
+            "SELECT original_actor_id, episode_id FROM public.dubbing_credits WHERE dubbing_edition_id = %s AND speaker_id = %s AND episode_id IS NULL",
+            (ed_latam, sp_dub),
+        ).fetchone()
+    assert row == {"original_actor_id": None, "episode_id": None}
+
+    # Verify migration 013 is 100% idempotent when re-executed
+    migration_013 = MIGRATIONS_DIR / "013_expand_international_dubbing_entities.sql"
+    res = subprocess.run(
+        [
+            "psql",
+            "-h",
+            os.environ["PGHOST"],
+            "-d",
+            os.environ["PGDATABASE"],
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-q",
+            "-f",
+            str(migration_013),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"Re-running migration 013 failed: {res.stderr}"

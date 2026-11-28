@@ -101,6 +101,8 @@ package "public schema (core dubbing model)" {
     edition_label : TEXT <<UK>>
     release_year : SMALLINT <<UK>>
     localized_title : TEXT
+    distribution_channel : TEXT
+    * dubbing_method : TEXT
     --
     * primary_source : TEXT
     * is_verified : BOOLEAN
@@ -142,6 +144,94 @@ package "public schema (core dubbing model)" {
     * updated_at : TIMESTAMPTZ
   }
 
+  entity "public.character_aliases" as character_aliases {
+    * id : BIGINT <<PK, identity>>
+    --
+    * character_id : BIGINT <<FK, UK>>
+    * alias_name : TEXT <<UK>>
+    * alias_type : TEXT
+    locale : TEXT <<UK>>
+    * is_primary : BOOLEAN
+    --
+    * source : TEXT
+    * is_verified : BOOLEAN
+    last_seen_at : TIMESTAMPTZ
+    * created_at : TIMESTAMPTZ
+    * updated_at : TIMESTAMPTZ
+  }
+
+  entity "public.original_actors" as original_actors {
+    * id : BIGINT <<PK, identity>>
+    * public_id : TEXT <<UK, generated>>
+    --
+    * display_name : TEXT
+    * sort_name : TEXT
+    country_code : TEXT
+    wikidata_qid : TEXT <<UK>>
+    imdb_nconst : TEXT <<UK>>
+    tmdb_person_id : INTEGER <<UK>>
+    speaker_id : BIGINT <<FK, UK>>
+    --
+    * primary_source : TEXT
+    * is_verified : BOOLEAN
+    last_seen_at : TIMESTAMPTZ
+    * created_at : TIMESTAMPTZ
+    * updated_at : TIMESTAMPTZ
+  }
+
+  entity "public.media_original_cast" as media_original_cast {
+    * id : BIGINT <<PK, identity>>
+    --
+    * media_source_id : BIGINT <<FK, UK>>
+    * original_actor_id : BIGINT <<FK, UK>>
+    character_id : BIGINT <<FK, UK>>
+    credited_as : TEXT
+    billing_section : TEXT
+    episode_range : TEXT <<UK>>
+    credit_order : SMALLINT
+    --
+    * source : TEXT
+    * is_verified : BOOLEAN
+    last_seen_at : TIMESTAMPTZ
+    * created_at : TIMESTAMPTZ
+    * updated_at : TIMESTAMPTZ
+  }
+
+  entity "public.media_episodes" as media_episodes {
+    * id : BIGINT <<PK, identity>>
+    * public_id : TEXT <<UK, generated>>
+    --
+    * media_source_id : BIGINT <<FK, UK>>
+    season_number : SMALLINT <<UK>>
+    * episode_number : SMALLINT <<UK>>
+    episode_code : TEXT
+    original_title : TEXT
+    air_year : SMALLINT
+    wikidata_qid : TEXT <<UK>>
+    imdb_tconst : TEXT <<UK>>
+    --
+    * primary_source : TEXT
+    * is_verified : BOOLEAN
+    last_seen_at : TIMESTAMPTZ
+    * created_at : TIMESTAMPTZ
+    * updated_at : TIMESTAMPTZ
+  }
+
+  entity "public.media_episode_titles" as media_episode_titles {
+    * id : BIGINT <<PK, identity>>
+    --
+    * episode_id : BIGINT <<FK, UK>>
+    * lang_code : TEXT <<UK>>
+    region_code : TEXT <<UK>>
+    * localized_title : TEXT
+    --
+    * source : TEXT
+    * is_verified : BOOLEAN
+    last_seen_at : TIMESTAMPTZ
+    * created_at : TIMESTAMPTZ
+    * updated_at : TIMESTAMPTZ
+  }
+
   entity "public.dubbing_credits" as dubbing_credits {
     * id : BIGINT <<PK, identity>>
     --
@@ -150,10 +240,14 @@ package "public schema (core dubbing model)" {
     character_id : BIGINT <<FK, UK>>
     * role_type : TEXT <<UK>>
     credited_as : TEXT
+    original_actor_id : BIGINT <<FK, UK>>
     original_actor_name : TEXT <<UK>>
     original_actor_qid : TEXT
+    episode_id : BIGINT <<FK, UK>>
     episode_range : TEXT <<UK>>
     is_main_cast : BOOLEAN
+    is_credited : BOOLEAN
+    credit_order : SMALLINT
     notes : TEXT
     --
     * source : TEXT
@@ -171,6 +265,13 @@ studios ||--o{ studio_aliases : "aliases"
 studios ||--o{ studio_relationships : "studio_id (source)"
 studios ||--o{ studio_relationships : "related_studio_id (target)"
 media_sources |o--o{ characters : "origin work (optional)"
+characters ||--o{ character_aliases : "aliases"
+media_sources ||--o{ media_episodes : "episodes"
+media_episodes ||--o{ media_episode_titles : "localized titles"
+speakers |o--o| original_actors : "speaker_id (optional 1:1)"
+media_sources ||--o{ media_original_cast : "original cast"
+original_actors ||--o{ media_original_cast : "cast appearances"
+characters |o--o{ media_original_cast : "character_id (optional)"
 
 note bottom of studio_aliases
   <<UK>> columns form NULL-safe functional unique index
@@ -182,6 +283,8 @@ studios ||--o{ dubbing_edition_studios : "edition roles"
 dubbing_editions ||--o{ dubbing_credits : "credits"
 speakers ||--o{ dubbing_credits : "credits"
 characters |o--o{ dubbing_credits : "character_id (optional)"
+original_actors |o--o{ dubbing_credits : "original_actor_id (optional)"
+media_episodes |o--o{ dubbing_credits : "episode_id (optional)"
 
 note bottom of media_sources
   tmdb_media_type and tmdb_id form one composite unique key
@@ -193,12 +296,40 @@ note bottom of dubbing_editions
   uq_dubbing_editions_natural (media_source_id, lang_code,
   COALESCE(region_code, ''), edition_type, COALESCE(release_year, 0),
   COALESCE(lower(btrim(edition_label)), '')).
+  region_code supports ISO 3166-1 alpha-2 (e.g. ES) or
+  UN M.49 3-digit macro-regions (e.g. 419).
+end note
+
+note bottom of character_aliases
+  <<UK>> columns form NULL-safe functional unique index
+  uq_character_aliases_char_name_locale
+  (character_id, lower(btrim(alias_name)), COALESCE(locale, '')).
+  uq_character_aliases_primary_per_locale enforces at most one is_primary per locale.
+end note
+
+note bottom of media_original_cast
+  <<UK>> columns form NULL-safe functional unique index
+  uq_media_original_cast_natural (media_source_id, original_actor_id,
+  COALESCE(character_id, -1), COALESCE(lower(btrim(episode_range)), '')).
+end note
+
+note bottom of media_episodes
+  wikidata_qid and imdb_tconst are individual <<UK>> keys.
+  uq_media_episodes_natural enforces uniqueness on
+  (media_source_id, COALESCE(season_number, -1), episode_number).
+end note
+
+note bottom of media_episode_titles
+  <<UK>> columns form NULL-safe functional unique index
+  uq_media_episode_titles_locale
+  (episode_id, lang_code, COALESCE(region_code, '')).
 end note
 
 note bottom of dubbing_credits
   <<UK>> columns form NULL-safe functional unique index
   uq_dubbing_credits_natural (dubbing_edition_id, speaker_id, role_type,
-  COALESCE(character_id, -1), COALESCE(lower(btrim(original_actor_name)), ''),
-  COALESCE(lower(btrim(episode_range)), '')).
+  COALESCE(character_id, -1), COALESCE(original_actor_id, -1),
+  COALESCE(lower(btrim(original_actor_name)), ''),
+  COALESCE(episode_id, -1), COALESCE(lower(btrim(episode_range)), '')).
 end note
 @enduml
