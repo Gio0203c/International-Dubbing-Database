@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,15 @@ from etl.run_wikidata_sync import (
     get_previous_successful_count,
 )
 from etl.wikidata.extract import fetch_sparql_bindings, load_query
+from etl.wikidata.markets import (
+    DEFAULT_CHUNK_SIZE,
+    MARKETS,
+    build_relationships_hydration_query,
+    fetch_country_speaker_qids,
+    fetch_hydrated_bindings,
+    get_market,
+    source_name_for_market,
+)
 from etl.wikidata.relationships import (
     DEFAULT_RELATIONSHIPS_QUERY_PATH,
     RelationshipLoadResult,
@@ -52,19 +62,45 @@ class RelationshipsSyncSummary:
 def run_relationships_sync(
     *,
     query_path: Path = DEFAULT_RELATIONSHIPS_QUERY_PATH,
+    country: str | None = None,
+    qids: Sequence[str] | None = None,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
     min_volume_ratio: float = DEFAULT_MIN_VOLUME_RATIO,
     force: bool = False,
+    allow_empty_initial: bool = False,
     bindings_override: list[dict[str, Any]] | None = None,
 ) -> RelationshipsSyncSummary:
     """Run Extract -> Transform -> Circuit Breaker -> Load -> Audit for relationships."""
+    source_name = source_name_for_market(SOURCE_NAME, country)
     with transaction() as conn:
-        run_id = create_etl_run(conn, SOURCE_NAME)
+        run_id = create_etl_run(conn, source_name)
 
     rows_extracted = 0
     rows_discarded = 0
 
     try:
-        if bindings_override is None:
+        if bindings_override is not None:
+            bindings = list(bindings_override)
+        elif country is not None:
+            market = get_market(country)
+            target_qids = (
+                list(qids)
+                if qids is not None
+                else fetch_country_speaker_qids(market)
+            )
+            logger.info(
+                "Starting Wikidata relationships sync run_id=%d for market %s (%d QIDs, chunk_size=%d).",
+                run_id,
+                market.code,
+                len(target_qids),
+                chunk_size,
+            )
+            bindings = fetch_hydrated_bindings(
+                target_qids,
+                build_relationships_hydration_query,
+                chunk_size=chunk_size,
+            )
+        else:
             query = load_query(query_path)
             logger.info(
                 "Starting Wikidata relationships sync run_id=%d using %s",
@@ -72,8 +108,6 @@ def run_relationships_sync(
                 query_path,
             )
             bindings = fetch_sparql_bindings(query)
-        else:
-            bindings = list(bindings_override)
 
         rows_extracted = len(bindings)
         transform_res = transform_relationship_bindings(bindings)
@@ -88,18 +122,21 @@ def run_relationships_sync(
         )
 
         with transaction() as conn:
-            previous_count = get_previous_successful_count(conn, SOURCE_NAME)
+            previous_count = get_previous_successful_count(conn, source_name)
 
-        abort_reason = (
-            "Extracted zero valid relationship records from Wikidata."
-            if not valid_records
-            else check_circuit_breaker(
+        if not valid_records:
+            abort_reason = (
+                None
+                if (allow_empty_initial and previous_count is None)
+                else "Extracted zero valid relationship records from Wikidata."
+            )
+        else:
+            abort_reason = check_circuit_breaker(
                 rows_extracted,
                 previous_count,
                 min_ratio=min_volume_ratio,
                 force=force,
             )
-        )
         if abort_reason is not None and not force:
             logger.error(
                 "Circuit breaker aborted relationships run_id=%d: %s",
@@ -175,7 +212,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--query",
         type=Path,
         default=DEFAULT_RELATIONSHIPS_QUERY_PATH,
-        help="Path to the .sparql relationships query file.",
+        help="Path to the .sparql relationships query file (used when --country is not set).",
+    )
+    parser.add_argument(
+        "--country",
+        type=str.upper,
+        choices=sorted(MARKETS),
+        default=None,
+        help="ISO 3166-1 alpha-2 market code for batched multi-country sync (e.g. FR, ES, DE, JP).",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=DEFAULT_CHUNK_SIZE,
+        help=f"QIDs per WDQS hydration chunk when --country is set (default: {DEFAULT_CHUNK_SIZE}).",
     )
     parser.add_argument(
         "--min-volume-ratio",
@@ -200,6 +250,8 @@ def main() -> None:
     try:
         run_relationships_sync(
             query_path=args.query,
+            country=args.country,
+            chunk_size=args.chunk_size,
             min_volume_ratio=args.min_volume_ratio,
             force=args.force,
         )

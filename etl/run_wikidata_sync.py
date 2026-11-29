@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,15 @@ from etl.wikidata.extract import (
     save_raw_bindings,
 )
 from etl.wikidata.load import LoadResult, load_speakers
+from etl.wikidata.markets import (
+    DEFAULT_CHUNK_SIZE,
+    MARKETS,
+    build_speakers_hydration_query,
+    fetch_country_speaker_qids,
+    fetch_hydrated_bindings,
+    get_market,
+    source_name_for_market,
+)
 from etl.wikidata.transform import transform_bindings
 
 load_dotenv()
@@ -144,31 +154,54 @@ def check_circuit_breaker(
 def run_sync(
     *,
     query_path: Path = DEFAULT_QUERY_PATH,
+    country: str | None = None,
+    qids: Sequence[str] | None = None,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
     min_volume_ratio: float = DEFAULT_MIN_VOLUME_RATIO,
     force: bool = False,
     bindings_override: list[dict[str, Any]] | None = None,
 ) -> SyncSummary:
     """Run Extract -> Staging -> Transform -> Circuit Breaker -> Load -> Audit."""
+    source_name = source_name_for_market(SOURCE_NAME, country)
     with transaction() as conn:
-        run_id = create_etl_run(conn, SOURCE_NAME)
+        run_id = create_etl_run(conn, source_name)
 
     rows_extracted = 0
     rows_discarded = 0
 
     try:
-        if bindings_override is None:
+        if bindings_override is not None:
+            bindings = list(bindings_override)
+        elif country is not None:
+            market = get_market(country)
+            target_qids = (
+                list(qids)
+                if qids is not None
+                else fetch_country_speaker_qids(market)
+            )
+            logger.info(
+                "Starting Wikidata sync run_id=%d for market %s (%d QIDs, chunk_size=%d).",
+                run_id,
+                market.code,
+                len(target_qids),
+                chunk_size,
+            )
+            bindings = fetch_hydrated_bindings(
+                target_qids,
+                lambda chunk: build_speakers_hydration_query(chunk, market),
+                chunk_size=chunk_size,
+            )
+        else:
             query = load_query(query_path)
             logger.info("Starting Wikidata sync run_id=%d using %s", run_id, query_path)
             bindings = fetch_sparql_bindings(query)
-        else:
-            bindings = list(bindings_override)
 
         rows_extracted = len(bindings)
         logger.info("Extracted %d raw rows from Wikidata.", rows_extracted)
 
         with transaction() as conn:
             save_raw_bindings(conn, bindings, run_id=run_id)
-            previous_count = get_previous_successful_count(conn, SOURCE_NAME)
+            previous_count = get_previous_successful_count(conn, source_name)
 
         transform_res = transform_bindings(bindings)
         rows_discarded = transform_res.discarded_count
@@ -257,7 +290,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--query",
         type=Path,
         default=DEFAULT_QUERY_PATH,
-        help="Path to the .sparql query file.",
+        help="Path to the .sparql query file (used when --country is not set).",
+    )
+    parser.add_argument(
+        "--country",
+        type=str.upper,
+        choices=sorted(MARKETS),
+        default=None,
+        help="ISO 3166-1 alpha-2 market code for batched multi-country sync (e.g. FR, ES, DE, JP).",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=DEFAULT_CHUNK_SIZE,
+        help=f"QIDs per WDQS hydration chunk when --country is set (default: {DEFAULT_CHUNK_SIZE}).",
     )
     parser.add_argument(
         "--min-volume-ratio",
@@ -282,6 +328,8 @@ def main() -> None:
     try:
         run_sync(
             query_path=args.query,
+            country=args.country,
+            chunk_size=args.chunk_size,
             min_volume_ratio=args.min_volume_ratio,
             force=args.force,
         )

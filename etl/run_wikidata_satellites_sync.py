@@ -22,6 +22,17 @@ from etl.run_wikidata_sync import (
     get_previous_successful_count,
 )
 from etl.wikidata.extract import fetch_sparql_bindings, load_query
+from etl.wikidata.markets import (
+    DEFAULT_CHUNK_SIZE,
+    MARKETS,
+    build_aliases_hydration_query,
+    build_external_ids_hydration_query,
+    build_languages_hydration_query,
+    fetch_country_speaker_qids,
+    fetch_hydrated_bindings,
+    get_market,
+    source_name_for_market,
+)
 from etl.wikidata.satellites import (
     DEFAULT_ALIASES_QUERY_PATH,
     DEFAULT_EXTERNAL_IDS_QUERY_PATH,
@@ -74,6 +85,10 @@ def _run_single_target(
     min_volume_ratio: float,
     force: bool,
     bindings_override: list[dict[str, Any]] | None,
+    hydrated_query_builder: Callable[[Sequence[str]], str] | None = None,
+    qids: Sequence[str] | None = None,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    allow_empty_initial: bool = False,
 ) -> SatelliteTargetSummary:
     with transaction() as conn:
         run_id = create_etl_run(conn, source_name)
@@ -82,7 +97,23 @@ def _run_single_target(
     rows_discarded = 0
 
     try:
-        if bindings_override is None:
+        if bindings_override is not None:
+            bindings = list(bindings_override)
+        elif hydrated_query_builder is not None and qids is not None:
+            logger.info(
+                "Starting Wikidata %s sync run_id=%d (%s, %d QIDs, chunk_size=%d).",
+                target,
+                run_id,
+                source_name,
+                len(qids),
+                chunk_size,
+            )
+            bindings = fetch_hydrated_bindings(
+                qids,
+                hydrated_query_builder,
+                chunk_size=chunk_size,
+            )
+        else:
             query = load_query(query_path)
             logger.info(
                 "Starting Wikidata %s sync run_id=%d using %s",
@@ -91,8 +122,6 @@ def _run_single_target(
                 query_path,
             )
             bindings = fetch_sparql_bindings(query)
-        else:
-            bindings = list(bindings_override)
 
         rows_extracted = len(bindings)
         transform_res = transform_fn(bindings)
@@ -110,16 +139,19 @@ def _run_single_target(
         with transaction() as conn:
             previous_count = get_previous_successful_count(conn, source_name)
 
-        abort_reason = (
-            f"Extracted zero valid {target} records from Wikidata."
-            if not valid_records
-            else check_circuit_breaker(
+        if not valid_records:
+            abort_reason = (
+                None
+                if (allow_empty_initial and previous_count is None)
+                else f"Extracted zero valid {target} records from Wikidata."
+            )
+        else:
+            abort_reason = check_circuit_breaker(
                 rows_extracted,
                 previous_count,
                 min_ratio=min_volume_ratio,
                 force=force,
             )
-        )
         if abort_reason is not None and not force:
             logger.error(
                 "Circuit breaker aborted %s run_id=%d: %s",
@@ -196,34 +228,75 @@ def _run_single_target(
 def run_satellites_sync(
     *,
     targets: Sequence[str] = ("aliases", "languages", "external_ids"),
+    country: str | None = None,
+    qids: Sequence[str] | None = None,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
     min_volume_ratio: float = DEFAULT_MIN_VOLUME_RATIO,
     force: bool = False,
+    allow_empty_initial: bool = False,
     aliases_bindings_override: list[dict[str, Any]] | None = None,
     languages_bindings_override: list[dict[str, Any]] | None = None,
     external_ids_bindings_override: list[dict[str, Any]] | None = None,
 ) -> SatellitesSyncSummary:
     """Run Extract -> Transform -> Circuit Breaker -> Load for requested satellite tables."""
-    target_specs: dict[str, tuple[str, Path, Callable[..., Any], Callable[..., SatelliteLoadResult], list[dict[str, Any]] | None]] = {
+    market = get_market(country) if country is not None else None
+    target_qids: list[str] | None = None
+    if market is not None:
+        overrides_by_target = {
+            "aliases": aliases_bindings_override,
+            "languages": languages_bindings_override,
+            "external_ids": external_ids_bindings_override,
+        }
+        needs_network = any(overrides_by_target.get(t) is None for t in targets)
+        if needs_network:
+            target_qids = (
+                list(qids)
+                if qids is not None
+                else fetch_country_speaker_qids(market)
+            )
+
+    target_specs: dict[
+        str,
+        tuple[
+            str,
+            Path,
+            Callable[..., Any],
+            Callable[..., SatelliteLoadResult],
+            list[dict[str, Any]] | None,
+            Callable[[Sequence[str]], str] | None,
+        ],
+    ] = {
         "aliases": (
-            "wikidata_aliases",
+            source_name_for_market("wikidata_aliases", country),
             DEFAULT_ALIASES_QUERY_PATH,
             transform_alias_bindings,
             load_speaker_aliases,
             aliases_bindings_override,
+            (
+                (lambda chunk, m=market: build_aliases_hydration_query(chunk, m))
+                if market is not None
+                else None
+            ),
         ),
         "languages": (
-            "wikidata_languages",
+            source_name_for_market("wikidata_languages", country),
             DEFAULT_LANGUAGES_QUERY_PATH,
             transform_language_bindings,
             load_speaker_languages,
             languages_bindings_override,
+            build_languages_hydration_query if market is not None else None,
         ),
         "external_ids": (
-            "wikidata_external_ids",
+            source_name_for_market("wikidata_external_ids", country),
             DEFAULT_EXTERNAL_IDS_QUERY_PATH,
             transform_external_id_bindings,
             load_speaker_external_ids,
             external_ids_bindings_override,
+            (
+                (lambda chunk, m=market: build_external_ids_hydration_query(chunk, m))
+                if market is not None
+                else None
+            ),
         ),
     }
 
@@ -231,7 +304,14 @@ def run_satellites_sync(
     for target in targets:
         if target not in target_specs:
             raise ValueError(f"Unsupported satellite sync target: {target!r}")
-        source_name, query_path, transform_fn, load_fn, override = target_specs[target]
+        (
+            source_name,
+            query_path,
+            transform_fn,
+            load_fn,
+            override,
+            hydrated_builder,
+        ) = target_specs[target]
         results[target] = _run_single_target(
             target=target,
             source_name=source_name,
@@ -241,6 +321,10 @@ def run_satellites_sync(
             min_volume_ratio=min_volume_ratio,
             force=force,
             bindings_override=override,
+            hydrated_query_builder=hydrated_builder,
+            qids=target_qids,
+            chunk_size=chunk_size,
+            allow_empty_initial=allow_empty_initial,
         )
 
     return SatellitesSyncSummary(results=results)
@@ -255,6 +339,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         choices=("all", "aliases", "languages", "external_ids"),
         default="all",
         help="Run all satellite targets or a single table sync.",
+    )
+    parser.add_argument(
+        "--country",
+        type=str.upper,
+        choices=sorted(MARKETS),
+        default=None,
+        help="ISO 3166-1 alpha-2 market code for batched multi-country sync (e.g. FR, ES, DE, JP).",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=DEFAULT_CHUNK_SIZE,
+        help=f"QIDs per WDQS hydration chunk when --country is set (default: {DEFAULT_CHUNK_SIZE}).",
     )
     parser.add_argument(
         "--min-volume-ratio",
@@ -284,6 +381,8 @@ def main() -> None:
     try:
         run_satellites_sync(
             targets=targets,
+            country=args.country,
+            chunk_size=args.chunk_size,
             min_volume_ratio=args.min_volume_ratio,
             force=args.force,
         )

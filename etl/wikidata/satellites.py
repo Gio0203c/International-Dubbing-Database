@@ -42,7 +42,7 @@ ALLOWED_LANGUAGE_ROLES = frozenset({"native", "working", "spoken"})
 
 PROVIDER_RE = re.compile(r"^[a-z][a-z0-9_]{1,49}$")
 CORE_BRIDGE_PROVIDERS = frozenset({"wikidata", "imdb", "tmdb"})
-WIKI_PROVIDERS = frozenset({"itwiki", "enwiki"})
+WIKI_PROVIDER_RE = re.compile(r"^[a-z]{2,3}wiki$")
 
 
 @dataclass(frozen=True)
@@ -139,7 +139,7 @@ def _normalize_external_id(provider: str, raw_value: str) -> str | None:
     value = clean_text(raw_value)
     if not value or is_blank_node(value):
         return None
-    if provider in WIKI_PROVIDERS and "/wiki/" in value:
+    if WIKI_PROVIDER_RE.match(provider) and "/wiki/" in value:
         title = value.split("/wiki/", 1)[1]
         value = clean_text(unquote(title))
         if not value:

@@ -283,3 +283,24 @@ Scaling IDDb from Italian dubbing metadata to global multi-language workflows ex
 ### Consequences
 
 IDDb models macro-regional editions such as `es-419`, AI-assisted/synthetic track disclosures, localized character names, structured live-action original casts, per-episode localization credits and titles, and Eastern European *lector* and accessibility credits without breaking backward compatibility on existing free-text `original_actor_name` and `episode_range` columns. Bridge-IDs-Only rules remain intact for `original_actors` and `media_episodes`, and provenance/audit coverage spans all 18 core domain tables (24 database tables total: 22 in `public` and 2 in `staging`), reflected in [dubbing_er.puml](diagrams/dubbing_er.puml) and [provenance_er.puml](diagrams/provenance_er.puml).
+
+## ADR-013: Multi-Country Batched Wikidata Sync and Editorial Curation Rules
+
+### Context
+
+Scaling the Wikidata ETL beyond Italy to major global voice-acting markets—such as France (`FR`), Spain (`ES`), Germany (`DE`), the United Kingdom (`GB`), the United States (`US`), Japan (`JP`), Mexico (`MX`), Brazil (`BR`), and South Korea (`KR`)—exposes three operational and editorial challenges:
+
+1. **WDQS query timeouts on large countries:** Monolithic `GROUP_CONCAT` SPARQL queries joining 7 voice-acting occupations with large citizenship sets (`Q17` Japan ~8,800 seiyū, `Q30` United States ~6,100 voice actors, `Q183` Germany ~3,000) hit Blazegraph's 60-second `HTTP 504` ceiling when the optimizer starts from `P27`/`P31` rather than `P106`.
+2. **Circuit-breaker isolation and non-Latin scripts:** Running different countries under a single `etl_runs.source = 'wikidata'` would cause smaller markets (e.g. `ES` or `MX`) to trip the volume-drop circuit breaker against larger markets (`JP` or `US`). Meanwhile, Japanese and Korean speakers require consistent Latin `display_name` / `sort_name` keys for international browsing while keeping native kanji/hangul searchable.
+
+### Decision
+
+`etl/wikidata/markets.py`, `etl/run_international_wikidata_sync.py`, and `--country` flags on the existing Wikidata sync runners implement a two-stage batched architecture:
+
+- **Market registry (`MARKETS`) and isolated baselines:** Registers 10 initial ISO 3166-1 alpha-2 markets (`IT`, `FR`, `ES`, `DE`, `GB`, `US`, `JP`, `MX`, `BR`, `KR`) with validated citizenship QIDs (including historical successor states where needed), ordered label/alias language fallbacks, and localized Wikipedia sitelink editions. `source_name_for_market()` maps `IT` to the legacy `wikidata*` source names (100% backward compatible) and every other market to `wikidata_<cc>` / `wikidata_<target>_<cc>`, giving each country an independent circuit-breaker baseline in `public.etl_runs`.
+- **Stage-1 QID discovery + Stage-2 polite chunked hydration:** `fetch_country_speaker_qids()` discovers all unique speaker QIDs once per market using Blazegraph's `hint:Query hint:optimizer "None"` starting from `wdt:P106 ?occ` -> `wdt:P27 ?country` -> `wdt:P31 wd:Q5` (resolving even Japan's ~8,850 seiyū in ~4 seconds). `fetch_hydrated_bindings()` then hydrates speakers, relationships, aliases, languages, and external IDs in deterministic chunks (`DEFAULT_CHUNK_SIZE = 250`, `DEFAULT_INTER_CHUNK_DELAY = 0.5` s) via `VALUES ?person { ... }` with strict `QID_RE` validation.
+- **Non-Latin native aliases & localized Wikipedia sitelinks:** For non-Latin markets (`JP`, `KR`), `display_name` prefers `en`/`mul` with native fallback while `build_aliases_hydration_query()` captures the native `rdfs:label` (`ja`/`ko`) into `public.speaker_aliases`. `etl/wikidata/satellites.py` generalizes sitelink normalization via `WIKI_PROVIDER_RE` (`^[a-z]{2,3}wiki$`) so `frwiki`, `eswiki`, `dewiki`, `jawiki`, `ptwiki`, `kowiki`, etc. store clean decoded titles under Bridge-IDs-Only governance.
+
+### Consequences
+
+IDDb scales cleanly from a single-country Italian catalog to tens of thousands of international voice actors across Latin and non-Latin markets without WDQS timeouts, preserves Italy's existing test and audit baselines, and remains strictly Wikidata `CC0` / Bridge-IDs-Only compliant.
