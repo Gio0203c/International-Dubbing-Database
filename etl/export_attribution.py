@@ -51,6 +51,10 @@ def build_attribution_markdown(conn: psycopg.Connection[dict[str, Any]]) -> tupl
                        OR btrim(source_revision_id) = ''
                    )
                )
+               OR (
+                   source_type = 'tvmaze'
+                   AND (source_url IS NULL OR btrim(source_url) = '')
+               )
             """,
             (list(ALLOWED_OPEN_SPDX),),
         )

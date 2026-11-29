@@ -304,3 +304,21 @@ Scaling the Wikidata ETL beyond Italy to major global voice-acting markets—suc
 ### Consequences
 
 IDDb scales cleanly from a single-country Italian catalog to tens of thousands of international voice actors across Latin and non-Latin markets without WDQS timeouts, preserves Italy's existing test and audit baselines, and remains strictly Wikidata `CC0` / Bridge-IDs-Only compliant.
+
+## ADR-014: Text-Only TVmaze CC BY-SA 4.0 Connector for Episodic Metadata and Original Cast
+
+### Context
+
+Migration `013` introduced normalized `public.media_episodes`, `public.original_actors`, and `public.media_original_cast` tables, while Wikidata covers only a small fraction of episodic cast and episode lists. Proprietary TV APIs (`TMDb`, `IMDb`) cannot be redistributed under `CC BY-SA 4.0`.
+
+### Decision
+
+`etl/tvmaze/` (`extract.py`, `transform.py`, `load.py`) and `etl/run_tvmaze_sync.py` add a polite, text-only TVmaze connector:
+
+- **Strict text-only hygiene:** `strip_forbidden_fields()` recursively drops `image`, `summary`, `schedule`, `rating`, `weight`, `_links`, and `dvdCountry` immediately on HTTP 200 and before transform, ensuring zero images or copyrighted descriptions ever enter PostgreSQL or disk.
+- **Polite rate limiting & non-clobbering upsert:** Enforces a minimum 0.5 s delay between live API calls (default 0.6 s, below TVmaze's 20 req / 10 s limit) with `Retry-After` / exponential backoff on `429`/`5xx`. Matches existing `public.media_sources` via `imdb_tconst` (preserving Wikidata `original_title` and `primary_source` and filling only `NULL` fields) while populating `media_episodes`, `characters`, `original_actors`, and `media_original_cast` idempotently and respecting `is_verified = TRUE`.
+- **Mandatory CC BY-SA 4.0 provenance:** Every created or enriched row records a deduplicated `public.provenance_records` entry (`source_type = 'tvmaze'`, `source_license = 'CC-BY-SA-4.0'`, canonical `source_url`, `attribution_text`), enforced by `etl/export_attribution.py`.
+
+### Consequences
+
+IDDb populates real episodic structures and original on-screen casts cleanly under `CC BY-SA 4.0` without touching proprietary APIs or non-free media assets.
