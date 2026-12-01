@@ -55,6 +55,14 @@ def build_attribution_markdown(conn: psycopg.Connection[dict[str, Any]]) -> tupl
                    source_type = 'tvmaze'
                    AND (source_url IS NULL OR btrim(source_url) = '')
                )
+               OR (
+                   source_type = 'musicbrainz_core'
+                   AND (
+                       source_url IS NULL
+                       OR btrim(source_url) = ''
+                       OR source_license <> 'CC0-1.0'
+                   )
+               )
             """,
             (list(ALLOWED_OPEN_SPDX),),
         )

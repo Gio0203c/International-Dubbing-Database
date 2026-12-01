@@ -322,3 +322,21 @@ Migration `013` introduced normalized `public.media_episodes`, `public.original_
 ### Consequences
 
 IDDb populates real episodic structures and original on-screen casts cleanly under `CC BY-SA 4.0` without touching proprietary APIs or non-free media assets.
+
+## ADR-015: MusicBrainz Core Data (`CC0-1.0`) Speaker Enrichment Connector
+
+### Context
+
+IDDb already stores over 7,000 MusicBrainz artist UUIDs (`P434`) in `public.speaker_external_ids`, while many international speakers still lack structured `sort_name`, partial birth/death dates, or localized aliases. MusicBrainz publishes Core Data under `CC0-1.0`, whereas its Supplementary Data (`tags`, `ratings`, `genres`, `annotations`) carries a `CC BY-NC-SA` license incompatible with IDDb's open commercial-safe governance.
+
+### Decision
+
+`etl/musicbrainz/` (`extract.py`, `transform.py`, `load.py`) and `etl/run_musicbrainz_sync.py` add a conservative `CC0-1.0` Core-Data-only enrichment connector:
+
+- **Core-Data-only hygiene:** Requests only `?inc=aliases&fmt=json` and recursively strips `FORBIDDEN_SUPPLEMENTARY_KEYS` (`annotation`, `tags`, `ratings`, `genres`, `collections`) on HTTP 200 and before transform. Enforces MusicBrainz's 1 req/s policy (`MIN_INTER_REQUEST_DELAY = 1.0` s, default `1.1` s) with `HTTP 503`/`429` exponential backoff.
+- **Non-clobbering enrichment:** Matches existing speakers strictly via `public.speaker_external_ids` (`provider = 'musicbrainz'`), skips non-`Person` artist entities, protects `is_verified = TRUE` rows, backfills only `NULL` fields (and `sort_name` only when it currently equals `display_name`), and appends new distinct aliases (`source = 'musicbrainz_core'`).
+- **Provenance & license gate:** Every updated speaker or inserted alias records a deduplicated `public.provenance_records` row (`source_type = 'musicbrainz_core'`, `source_license = 'CC0-1.0'`, canonical `https://musicbrainz.org/artist/<mbid>` URL), enforced by `etl/export_attribution.py`.
+
+### Consequences
+
+IDDb leverages MusicBrainz Core `CC0-1.0` metadata to improve international `sort_name` coverage, life-span dates, and aliases with zero risk of `CC BY-NC-SA` Supplementary Data contamination.
