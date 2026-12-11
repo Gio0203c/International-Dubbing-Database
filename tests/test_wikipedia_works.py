@@ -183,6 +183,29 @@ Storia del film.
     assert laundered.skipped_reason == "proprietary_catalog_ref_in_section"
     assert laundered.credits == ()
 
+    # Named ref defined outside dubbing section pointing to Il mondo dei doppiatori must hard-skip
+    named_ref_laundered = extract_work_dubbing_credits(
+        _page(
+            "Matrix",
+            "Q83495",
+            '== Doppiaggio ==\n* Neo: [[Luca Ward]]<ref name="genna" />\n'
+            '== Note ==\n<ref name="genna">Scheda su {{Il mondo dei doppiatori|film/matrix}}</ref>',
+        )
+    )
+    assert named_ref_laundered.skipped_reason == "proprietary_catalog_ref_in_section"
+    assert named_ref_laundered.credits == ()
+
+    # Page with {{Il mondo dei doppiatori}} external link and no inline ref in dubbing section must hard-skip
+    implicit_genna = extract_work_dubbing_credits(
+        _page(
+            "Matrix",
+            "Q83495",
+            "== Doppiaggio ==\n* Neo: [[Luca Ward]]\n== Collegamenti esterni ==\n* {{Il mondo dei doppiatori|film/matrix}}",
+        )
+    )
+    assert implicit_genna.skipped_reason == "proprietary_catalog_page_without_section_ref"
+    assert implicit_genna.credits == ()
+
 
 def test_wikipedia_works_sync_closed_world_and_idempotency(pg_env: None) -> None:
     with transaction() as conn:
@@ -234,7 +257,7 @@ def test_wikipedia_works_sync_closed_world_and_idempotency(pg_env: None) -> None
             "Q83495",
             """
 == Doppiaggio ==
-* Neo: [[Luca Ward]]
+* Neo (interpretato da Keanu Reeves), doppiato da [[Luca Ward]]
 * Morpheus: [[Doppiatore Non Esistente]]
 * Cypher: [[Mario Rossi]]
 * Direzione del doppiaggio: [[Francesco Vairano]]
@@ -248,6 +271,7 @@ def test_wikipedia_works_sync_closed_world_and_idempotency(pg_env: None) -> None
     assert first.load.works_processed == 1
     assert first.load.editions_inserted == 1
     assert first.load.characters_inserted == 0
+    assert first.load.original_actors_inserted == 1
     assert first.load.credits_inserted == 2
     assert first.load.credits_unmatched_speaker == 2
 
@@ -255,10 +279,27 @@ def test_wikipedia_works_sync_closed_world_and_idempotency(pg_env: None) -> None
     second = run_wikipedia_works_sync(pages_override=pages)
     assert second.load.editions_inserted == 0
     assert second.load.characters_inserted == 0
+    assert second.load.original_actors_inserted == 0
     assert second.load.credits_inserted == 0
     assert second.load.provenance_inserted == 0
 
     with transaction() as conn:
+        linked_actor = conn.execute(
+            """
+            SELECT oa.display_name, s.display_name AS speaker_name
+            FROM public.dubbing_credits dc
+            JOIN public.original_actors oa ON oa.id = dc.original_actor_id
+            JOIN public.speakers s ON s.id = dc.speaker_id
+            WHERE dc.role_type = 'voice'
+            """
+        ).fetchone()
+        assert linked_actor == {"display_name": "Keanu Reeves", "speaker_name": "Luca Ward"}
+
+        staged_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM staging.wikipedia_raw WHERE page_id = 999 AND revision_id = 777888"
+        ).fetchone()["n"]
+        assert staged_count == 1
+
         markdown, summary = build_attribution_markdown(conn)
         assert "itwiki" in markdown
         assert summary["total_provenance_records"] > 0

@@ -192,21 +192,30 @@ def test_core_dubbing_generated_ids_and_realistic_scenarios(pg_env: None) -> Non
         ed_klara_it = conn.execute(
             """
             INSERT INTO public.dubbing_editions (
-                media_source_id, studio_id, lang_code, region_code, edition_type,
+                media_source_id, lang_code, region_code, edition_type,
                 release_year, localized_title
             )
-            VALUES (%s, %s, 'it', NULL, 'dub', 2026, 'Klara e il sole')
+            VALUES (%s, 'it', NULL, 'dub', 2026, 'Klara e il sole')
             RETURNING id, public_id
             """,
-            (klara["id"], studio["id"]),
+            (klara["id"],),
         ).fetchone()
+        conn.execute(
+            """
+            INSERT INTO public.dubbing_edition_studios (
+                dubbing_edition_id, studio_id, role_type, is_primary
+            )
+            VALUES (%s, %s, 'dubbing_studio', TRUE)
+            """,
+            (ed_klara_it["id"], studio["id"]),
+        )
         ed_klara_redub = conn.execute(
             """
             INSERT INTO public.dubbing_editions (
-                media_source_id, studio_id, lang_code, region_code, edition_type,
+                media_source_id, lang_code, region_code, edition_type,
                 edition_label, release_year
             )
-            VALUES (%s, NULL, 'it', NULL, 'redub', 'Director Cut', 2028)
+            VALUES (%s, 'it', NULL, 'redub', 'Director Cut', 2028)
             RETURNING id, public_id
             """,
             (klara["id"],),
@@ -248,30 +257,38 @@ def test_core_dubbing_generated_ids_and_realistic_scenarios(pg_env: None) -> Non
         assert ch_klara["public_id"] == "ch0000001"
         assert ch_pumbaa["public_id"] == "ch0000002"
 
+        actor_jenna = conn.execute(
+            """
+            INSERT INTO public.original_actors (display_name, sort_name, wikidata_qid)
+            VALUES ('Jenna Ortega', 'Ortega, Jenna', 'Q19866940')
+            RETURNING id
+            """
+        ).fetchone()["id"]
+
         # Realistic dubbing_credits:
-        # 1) Live-action character + original_actor_name/QID (Klara | Jenna Ortega | Chiara Fabiano)
+        # 1) Live-action character + normalized original_actor_id (Klara | Jenna Ortega | Chiara Fabiano)
         # 2) Same speaker performing multiple roles in one edition + credited_as
         # 3) Voice recast via episode_range + all crew roles
         conn.execute(
             """
             INSERT INTO public.dubbing_credits (
-                dubbing_edition_id, speaker_id, character_id, role_type,
-                credited_as, original_actor_name, original_actor_qid, episode_range, is_main_cast
+                dubbing_edition_id, speaker_id, character_id, original_actor_id, role_type,
+                credited_as, episode_range, is_main_cast
             )
             VALUES
-                (%s, %s, %s, 'voice', NULL, 'Jenna Ortega', 'Q19866940', NULL, TRUE),
-                (%s, %s, %s, 'voice', 'Daniele Viri', NULL, NULL, NULL, TRUE),
-                (%s, %s, NULL, 'dubbing_director', 'Ernesto Brancucci', NULL, NULL, NULL, NULL),
-                (%s, %s, NULL, 'dialogue_adapter', NULL, NULL, NULL, NULL, NULL),
-                (%s, %s, NULL, 'assistant_director', NULL, NULL, NULL, NULL, NULL),
-                (%s, %s, NULL, 'sound_engineer', NULL, NULL, NULL, NULL, NULL),
-                (%s, %s, NULL, 'musical_director', NULL, NULL, NULL, NULL, NULL),
-                (%s, %s, NULL, 'theme_song', NULL, NULL, NULL, 'ep 1-52', NULL),
-                (%s, %s, %s, 'voice', NULL, NULL, NULL, 'ep 1-54', TRUE),
-                (%s, %s, %s, 'voice', NULL, NULL, NULL, 'ep 55-153', TRUE)
+                (%s, %s, %s, %s, 'voice', NULL, NULL, TRUE),
+                (%s, %s, %s, NULL, 'voice', 'Daniele Viri', NULL, TRUE),
+                (%s, %s, NULL, NULL, 'dubbing_director', 'Ernesto Brancucci', NULL, NULL),
+                (%s, %s, NULL, NULL, 'dialogue_adapter', NULL, NULL, NULL),
+                (%s, %s, NULL, NULL, 'assistant_director', NULL, NULL, NULL),
+                (%s, %s, NULL, NULL, 'sound_engineer', NULL, NULL, NULL),
+                (%s, %s, NULL, NULL, 'musical_director', NULL, NULL, NULL),
+                (%s, %s, NULL, NULL, 'theme_song', NULL, 'ep 1-52', NULL),
+                (%s, %s, %s, NULL, 'voice', NULL, 'ep 1-54', TRUE),
+                (%s, %s, %s, NULL, 'voice', NULL, 'ep 55-153', TRUE)
             """,
             (
-                ed_klara_it["id"], sp_chiara, ch_klara["id"],
+                ed_klara_it["id"], sp_chiara, ch_klara["id"], actor_jenna,
                 ed_series_it, sp_ernesto, ch_pumbaa["id"],
                 ed_series_it, sp_ernesto,
                 ed_series_it, sp_ernesto,
@@ -295,9 +312,13 @@ def test_core_dubbing_generated_ids_and_realistic_scenarios(pg_env: None) -> Non
         ).fetchall()
         klara_row = conn.execute(
             """
-            SELECT ch.name AS character_name, dc.original_actor_name, dc.original_actor_qid, s.display_name AS speaker_name
+            SELECT ch.name AS character_name,
+                   oa.display_name AS original_actor_name,
+                   oa.wikidata_qid AS original_actor_qid,
+                   s.display_name AS speaker_name
             FROM public.dubbing_credits dc
             JOIN public.characters ch ON ch.id = dc.character_id
+            JOIN public.original_actors oa ON oa.id = dc.original_actor_id
             JOIN public.speakers s ON s.id = dc.speaker_id
             WHERE dc.dubbing_edition_id = %s
             """,
@@ -334,9 +355,13 @@ def test_core_dubbing_constraints_and_cascades(pg_env: None) -> None:
         )
         ed1 = int(
             conn.execute(
-                "INSERT INTO public.dubbing_editions (media_source_id, studio_id, lang_code, edition_type) VALUES (%s, %s, 'it', 'dub') RETURNING id",
-                (m1, st1),
+                "INSERT INTO public.dubbing_editions (media_source_id, lang_code, edition_type) VALUES (%s, 'it', 'dub') RETURNING id",
+                (m1,),
             ).fetchone()["id"]
+        )
+        conn.execute(
+            "INSERT INTO public.dubbing_edition_studios (dubbing_edition_id, studio_id, role_type, is_primary) VALUES (%s, %s, 'dubbing_studio', TRUE)",
+            (ed1, st1),
         )
         ch1 = int(
             conn.execute(
@@ -378,8 +403,6 @@ def test_core_dubbing_constraints_and_cascades(pg_env: None) -> None:
         ("INSERT INTO public.dubbing_credits (dubbing_edition_id, speaker_id, role_type) VALUES (%s, %s, 'producer')", (ed1, sp_id)),
         ("INSERT INTO public.dubbing_credits (dubbing_edition_id, speaker_id, credited_as) VALUES (%s, %s, '  ')", (ed1, sp_id)),
         ("INSERT INTO public.dubbing_credits (dubbing_edition_id, speaker_id, episode_range) VALUES (%s, %s, '')", (ed1, sp_id)),
-        ("INSERT INTO public.dubbing_credits (dubbing_edition_id, speaker_id, original_actor_name) VALUES (%s, %s, ' ')", (ed1, sp_id)),
-        ("INSERT INTO public.dubbing_credits (dubbing_edition_id, speaker_id, original_actor_qid) VALUES (%s, %s, 'P123')", (ed1, sp_id)),
     ]
     for sql, params in bad_other:
         with pytest.raises(psycopg.errors.CheckViolation):
@@ -405,18 +428,19 @@ def test_core_dubbing_constraints_and_cascades(pg_env: None) -> None:
                 (ed1, sp_id, ch1),
             )
 
-    # ON DELETE SET NULL for studios and characters; ON DELETE CASCADE from media_source -> editions -> credits
+    # ON DELETE CASCADE on dubbing_edition_studios when deleting studios; ON DELETE SET NULL for characters
     with transaction() as conn:
         conn.execute("DELETE FROM public.studios WHERE id = %s", (st1,))
         conn.execute("DELETE FROM public.characters WHERE id = %s", (ch1,))
         ed_row = conn.execute(
-            "SELECT studio_id FROM public.dubbing_editions WHERE id = %s", (ed1,)
+            "SELECT primary_studio_id FROM public.v_dubbing_editions_primary_studio WHERE id = %s",
+            (ed1,),
         ).fetchone()
         cr_row = conn.execute(
             "SELECT character_id FROM public.dubbing_credits WHERE dubbing_edition_id = %s",
             (ed1,),
         ).fetchone()
-    assert ed_row == {"studio_id": None}
+    assert ed_row == {"primary_studio_id": None}
     assert cr_row == {"character_id": None}
 
     with transaction() as conn:
@@ -452,12 +476,24 @@ def test_studio_aliases_status_and_lineage(pg_env: None) -> None:
                 "INSERT INTO public.media_sources (original_title, media_type, release_year) VALUES ('Legacy Film', 'movie', 1988) RETURNING id"
             ).fetchone()["id"]
         )
+        ed_retro = int(
+            conn.execute(
+                """
+                INSERT INTO public.dubbing_editions (media_source_id, lang_code, edition_type, release_year)
+                VALUES (%s, 'it', 'dub', 1988)
+                RETURNING id
+                """,
+                (m_retro,),
+            ).fetchone()["id"]
+        )
         conn.execute(
             """
-            INSERT INTO public.dubbing_editions (media_source_id, studio_id, studio_credited_as, lang_code, edition_type, release_year)
-            VALUES (%s, %s, 'Gruppo Trenta', 'it', 'dub', 1988)
+            INSERT INTO public.dubbing_edition_studios (
+                dubbing_edition_id, studio_id, role_type, credited_as, is_primary
+            )
+            VALUES (%s, %s, 'dubbing_studio', 'Gruppo Trenta', TRUE)
             """,
-            (m_retro, st_pumaisdue),
+            (ed_retro, st_pumaisdue),
         )
 
         # Scenario 2: Distinct studios merging (CDC + Sefit -> CDC Sefit Group)
@@ -544,7 +580,7 @@ def test_studio_aliases_status_and_lineage(pg_env: None) -> None:
         ("INSERT INTO public.studios (name, status, closed_year) VALUES ('Bad 1', NULL, 1994)", ()),
         ("INSERT INTO public.studios (name, status, closed_year) VALUES ('Bad 2', 'active', 1994)", ()),
         ("INSERT INTO public.studios (name, status) VALUES ('Bad 3', 'bankrupt')", ()),
-        ("INSERT INTO public.dubbing_editions (media_source_id, lang_code, edition_type, studio_credited_as) VALUES (%s, 'fr', 'dub', '   ')", (m_retro,)),
+        ("INSERT INTO public.dubbing_edition_studios (dubbing_edition_id, studio_id, role_type, credited_as) VALUES (%s, %s, 'mixing_studio', '   ')", (ed_retro, st_pumaisdue)),
         ("INSERT INTO public.studio_aliases (studio_id, alias_name, start_year, end_year) VALUES (%s, 'Bad Years', 2000, 1995)", (st_pumaisdue,)),
         ("INSERT INTO public.studio_relationships (studio_id, related_studio_id, relationship_type) VALUES (%s, %s, 'merged_into')", (st_cdc, st_cdc)),
         ("INSERT INTO public.studio_relationships (studio_id, related_studio_id, relationship_type) VALUES (%s, %s, 'spun_off')", (st_cdc, st_iyuno)),
@@ -594,10 +630,10 @@ def test_expanded_dubbing_crew_roles_and_edition_studios(pg_env: None) -> None:
         ).fetchone()["id"]
         ed_id = conn.execute(
             """
-            INSERT INTO public.dubbing_editions (media_source_id, studio_id, lang_code, edition_type)
-            VALUES (%s, %s, 'it', 'dub') RETURNING id
+            INSERT INTO public.dubbing_editions (media_source_id, lang_code, edition_type)
+            VALUES (%s, 'it', 'dub') RETURNING id
             """,
-            (media_id, st_dub),
+            (media_id,),
         ).fetchone()["id"]
 
         new_roles = (
@@ -932,8 +968,8 @@ def test_migration_013_international_dubbing_entities_and_idempotency(pg_env: No
         ).fetchone()
     assert row == {"original_actor_id": None, "episode_id": None}
 
-    # Verify migration 013 is 100% idempotent when re-executed
-    migration_013 = MIGRATIONS_DIR / "013_expand_international_dubbing_entities.sql"
+    # Verify latest migration (014) is 100% idempotent when re-executed
+    migration_014 = MIGRATIONS_DIR / "014_normalize_editions_and_credits.sql"
     res = subprocess.run(
         [
             "psql",
@@ -945,10 +981,265 @@ def test_migration_013_international_dubbing_entities_and_idempotency(pg_env: No
             "ON_ERROR_STOP=1",
             "-q",
             "-f",
-            str(migration_013),
+            str(migration_014),
         ],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert res.returncode == 0, f"Re-running migration 013 failed: {res.stderr}"
+    assert res.returncode == 0, f"Re-running migration 014 failed: {res.stderr}"
+
+
+def test_migration_014_primary_studio_view_and_diamond_triggers(pg_env: None) -> None:
+    """Verify 014 schema normalization, is_primary uniqueness, view, and diamond integrity triggers."""
+    with transaction() as conn:
+        # 1. Confirm dropped legacy columns no longer exist
+        dropped_cols = conn.execute(
+            """
+            SELECT table_name, column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND (
+                  (table_name = 'dubbing_editions' AND column_name IN ('studio_id', 'studio_credited_as'))
+                  OR (table_name = 'dubbing_credits' AND column_name IN ('original_actor_name', 'original_actor_qid'))
+              )
+            """
+        ).fetchall()
+        assert dropped_cols == []
+
+        # 2. Setup two works, editions, episodes, studios, and a speaker
+        sp_id = conn.execute(
+            "INSERT INTO public.speakers (display_name, sort_name) VALUES ('Voice Test', 'Test, Voice') RETURNING id"
+        ).fetchone()["id"]
+        work_a = conn.execute(
+            "INSERT INTO public.media_sources (original_title, media_type) VALUES ('Series A', 'tv_series') RETURNING id"
+        ).fetchone()["id"]
+        work_b = conn.execute(
+            "INSERT INTO public.media_sources (original_title, media_type) VALUES ('Series B', 'tv_series') RETURNING id"
+        ).fetchone()["id"]
+        ed_a = conn.execute(
+            "INSERT INTO public.dubbing_editions (media_source_id, lang_code, edition_type) VALUES (%s, 'it', 'dub') RETURNING id",
+            (work_a,),
+        ).fetchone()["id"]
+        ep_a1 = conn.execute(
+            "INSERT INTO public.media_episodes (media_source_id, season_number, episode_number) VALUES (%s, 1, 1) RETURNING id",
+            (work_a,),
+        ).fetchone()["id"]
+        ep_b1 = conn.execute(
+            "INSERT INTO public.media_episodes (media_source_id, season_number, episode_number) VALUES (%s, 1, 1) RETURNING id",
+            (work_b,),
+        ).fetchone()["id"]
+
+        st_1 = conn.execute("INSERT INTO public.studios (name) VALUES ('Pumaisdue') RETURNING id").fetchone()["id"]
+        st_2 = conn.execute("INSERT INTO public.studios (name) VALUES ('Iyuno') RETURNING id").fetchone()["id"]
+        st_3 = conn.execute("INSERT INTO public.studios (name) VALUES ('Technicolor') RETURNING id").fetchone()["id"]
+
+        conn.execute(
+            """
+            INSERT INTO public.dubbing_edition_studios (
+                dubbing_edition_id, studio_id, role_type, credited_as, is_primary
+            )
+            VALUES
+                (%s, %s, 'dubbing_studio', 'Gruppo Trenta', TRUE),
+                (%s, %s, 'localization_vendor', 'Iyuno Italy', FALSE),
+                (%s, %s, 'mixing_studio', 'Technicolor', FALSE)
+            """,
+            (ed_a, st_1, ed_a, st_2, ed_a, st_3),
+        )
+
+        # Convenience view exposes the single primary studio cleanly
+        view_row = conn.execute(
+            """
+            SELECT primary_studio_id, primary_studio_name, primary_studio_role_type, primary_studio_credited_as
+            FROM public.v_dubbing_editions_primary_studio
+            WHERE id = %s
+            """,
+            (ed_a,),
+        ).fetchone()
+        assert view_row == {
+            "primary_studio_id": st_1,
+            "primary_studio_name": "Pumaisdue",
+            "primary_studio_role_type": "dubbing_studio",
+            "primary_studio_credited_as": "Gruppo Trenta",
+        }
+
+        # Valid episode credit (same media_source_id) succeeds
+        credit_a = conn.execute(
+            """
+            INSERT INTO public.dubbing_credits (dubbing_edition_id, speaker_id, episode_id, role_type)
+            VALUES (%s, %s, %s, 'voice')
+            RETURNING id
+            """,
+            (ed_a, sp_id, ep_a1),
+        ).fetchone()["id"]
+
+    # Second primary studio on the same edition must fail
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with transaction() as conn:
+            conn.execute(
+                """
+                UPDATE public.dubbing_edition_studios
+                SET is_primary = TRUE
+                WHERE dubbing_edition_id = %s AND studio_id = %s
+                """,
+                (ed_a, st_2),
+            )
+
+    # Diamond integrity: inserting credit linking Series A edition to Series B episode must fail
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO public.dubbing_credits (dubbing_edition_id, speaker_id, episode_id, role_type)
+                VALUES (%s, %s, %s, 'voice')
+                """,
+                (ed_a, sp_id, ep_b1),
+            )
+
+    # Diamond integrity: updating credit's episode_id to Series B episode must fail
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE public.dubbing_credits SET episode_id = %s WHERE id = %s",
+                (ep_b1, credit_a),
+            )
+
+    # Diamond integrity: reparenting edition or episode to another work while linked must fail
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE public.dubbing_editions SET media_source_id = %s WHERE id = %s",
+                (work_b, ed_a),
+            )
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE public.media_episodes SET media_source_id = %s WHERE id = %s",
+                (work_b, ep_a1),
+            )
+
+
+def test_migration_014_backfills_legacy_013_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Apply migrations 001..013, insert legacy studio/actor fields, run 014 twice, verify backfill."""
+    pg_bin = _find_pg_bin()
+    if pg_bin is None:
+        pytest.skip("PostgreSQL server binaries (initdb/pg_ctl) not available")
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="iddb_pg_m014_backfill_"))
+    pg_data = tmp_dir / "data"
+    pg_sock = tmp_dir / "sock"
+    pg_log = tmp_dir / "pg.log"
+    pg_sock.mkdir()
+
+    subprocess.run(
+        [str(pg_bin / "initdb"), "-D", str(pg_data), "--auth=trust", "--encoding=UTF8", "--locale=C.UTF-8"],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        [
+            str(pg_bin / "pg_ctl"),
+            "-D",
+            str(pg_data),
+            "-l",
+            str(pg_log),
+            "-o",
+            f"-k {pg_sock} -c listen_addresses=''",
+            "start",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.setenv("PGHOST", str(pg_sock))
+        monkeypatch.delenv("PGPORT", raising=False)
+        monkeypatch.setenv("PGDATABASE", "iddb_backfill_test")
+        monkeypatch.setenv("PGUSER", os.getenv("USER", "postgres"))
+        monkeypatch.delenv("PGPASSWORD", raising=False)
+
+        subprocess.run([str(pg_bin / "createdb"), "-h", str(pg_sock), "iddb_backfill_test"], check=True)
+
+        all_sql = sorted(MIGRATIONS_DIR.glob("*.sql"))
+        pre_014 = [f for f in all_sql if not f.name.startswith("014_")]
+        m014 = MIGRATIONS_DIR / "014_normalize_editions_and_credits.sql"
+
+        for sql_file in pre_014:
+            subprocess.run(
+                ["psql", "-h", str(pg_sock), "-d", "iddb_backfill_test", "-v", "ON_ERROR_STOP=1", "-q", "-f", str(sql_file)],
+                check=True,
+            )
+
+        with transaction() as conn:
+            sp_id = conn.execute(
+                "INSERT INTO public.speakers (display_name, sort_name) VALUES ('Chiara Fabiano', 'Fabiano, Chiara') RETURNING id"
+            ).fetchone()["id"]
+            st_id = conn.execute(
+                "INSERT INTO public.studios (name) VALUES ('Pumaisdue') RETURNING id"
+            ).fetchone()["id"]
+            m_id = conn.execute(
+                "INSERT INTO public.media_sources (original_title, media_type) VALUES ('Klara and the Sun', 'movie') RETURNING id"
+            ).fetchone()["id"]
+            ed_id = conn.execute(
+                """
+                INSERT INTO public.dubbing_editions (
+                    media_source_id, studio_id, studio_credited_as, lang_code, edition_type
+                )
+                VALUES (%s, %s, 'Gruppo Trenta', 'it', 'dub')
+                RETURNING id
+                """,
+                (m_id, st_id),
+            ).fetchone()["id"]
+            conn.execute(
+                """
+                INSERT INTO public.dubbing_credits (
+                    dubbing_edition_id, speaker_id, role_type, original_actor_name, original_actor_qid
+                )
+                VALUES (%s, %s, 'voice', 'Jenna Ortega', 'Q19866940')
+                """,
+                (ed_id, sp_id),
+            )
+
+        # Apply 014 twice to verify backfill + idempotency
+        for _ in range(2):
+            subprocess.run(
+                ["psql", "-h", str(pg_sock), "-d", "iddb_backfill_test", "-v", "ON_ERROR_STOP=1", "-q", "-f", str(m014)],
+                check=True,
+            )
+
+        with transaction() as conn:
+            des_row = conn.execute(
+                """
+                SELECT studio_id, role_type, credited_as, is_primary
+                FROM public.dubbing_edition_studios
+                WHERE dubbing_edition_id = %s
+                """,
+                (ed_id,),
+            ).fetchone()
+            cr_row = conn.execute(
+                """
+                SELECT oa.display_name, oa.wikidata_qid
+                FROM public.dubbing_credits dc
+                JOIN public.original_actors oa ON oa.id = dc.original_actor_id
+                WHERE dc.dubbing_edition_id = %s
+                """,
+                (ed_id,),
+            ).fetchone()
+
+        assert des_row == {
+            "studio_id": st_id,
+            "role_type": "dubbing_studio",
+            "credited_as": "Gruppo Trenta",
+            "is_primary": True,
+        }
+        assert cr_row == {"display_name": "Jenna Ortega", "wikidata_qid": "Q19866940"}
+    finally:
+        subprocess.run(
+            [str(pg_bin / "pg_ctl"), "-D", str(pg_data), "-m", "immediate", "stop"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        shutil.rmtree(tmp_dir, ignore_errors=True)

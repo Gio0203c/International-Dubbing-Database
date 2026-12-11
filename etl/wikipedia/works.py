@@ -27,8 +27,23 @@ WIKIPEDIA_ATTRIBUTION_TEMPLATE = (
 )
 
 PROPRIETARY_CATALOG_RE = re.compile(
-    r"(?:antoniogenna\.net|ilmondodeidoppiatori|behindthevoiceactors|imdb\.com|"
-    r"themoviedb\.org|myanimelist\.net|anidb\.net|anilist\.co|animeclick\.it)",
+    r"(?:antoniogenna(?:\.net)?|antonio\s+genna|il\s*mondo\s*dei\s*doppiatori|"
+    r"behind\s*the\s*voice\s*actors|imdb\.com|themoviedb\.org|myanimelist\.net|"
+    r"anidb\.net|anilist\.co|animeclick\.it)",
+    re.IGNORECASE,
+)
+
+DUBBING_CATALOG_PAGE_RE = re.compile(
+    r"(?:\{\{\s*Il\s+mondo\s+dei\s+doppiatori\b|antoniogenna\.net)",
+    re.IGNORECASE,
+)
+
+NAMED_REF_DEF_RE = re.compile(
+    r"<ref\b[^>]*\bname\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s/>]+))[^>]*>(.*?)</ref>",
+    re.IGNORECASE | re.DOTALL,
+)
+NAMED_REF_USE_RE = re.compile(
+    r"<ref\b[^>]*\bname\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s/>]+))[^>]*/>",
     re.IGNORECASE,
 )
 
@@ -43,6 +58,16 @@ REF_BLOCK_RE = re.compile(r"<ref\b[^>]*>.*?</ref>|<ref\b[^>]*/>", re.IGNORECASE 
 COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 WIKILINK_RE = re.compile(r"\[\[([^|\]]+)(?:\|([^\]]+))?\]\]")
+PLACEHOLDER_ACTOR_NAMES = frozenset(
+    {"?", "-", "–", "—", "n/a", "n/d", "nd", "sconosciuto", "unknown", "nessuno"}
+)
+
+
+def _clean_actor_name(value: str | None) -> str | None:
+    cleaned = clean_text(value) if value else None
+    if not cleaned or cleaned.lower() in PLACEHOLDER_ACTOR_NAMES:
+        return None
+    return cleaned
 
 CREW_DIRECTOR_RE = re.compile(
     r"(?:direzione\s+del\s+doppiaggio|direttore\s+del\s+doppiaggio)\s*[:\-–]\s*(.+)",
@@ -92,6 +117,7 @@ class WikipediaWorksLoadResult:
     works_skipped_compliance: int = 0
     editions_inserted: int = 0
     characters_inserted: int = 0
+    original_actors_inserted: int = 0
     credits_inserted: int = 0
     credits_unmatched_speaker: int = 0
     provenance_inserted: int = 0
@@ -102,6 +128,7 @@ class WikipediaWorksLoadResult:
         self.works_skipped_compliance += other.works_skipped_compliance
         self.editions_inserted += other.editions_inserted
         self.characters_inserted += other.characters_inserted
+        self.original_actors_inserted += other.original_actors_inserted
         self.credits_inserted += other.credits_inserted
         self.credits_unmatched_speaker += other.credits_unmatched_speaker
         self.provenance_inserted += other.provenance_inserted
@@ -243,7 +270,7 @@ def _parse_wikitable(table_text: str) -> list[ExtractedWorkCredit]:
         char_name = _strip_markup(row[char_idx])
         if not char_name:
             continue
-        actor_name = (
+        actor_name = _clean_actor_name(
             _strip_markup(row[actor_idx])
             if actor_idx is not None and actor_idx < len(row)
             else None
@@ -323,7 +350,7 @@ def _parse_section_credits(section_text: str) -> list[ExtractedWorkCredit]:
             dopp_m = BULLET_DOPPIATO_RE.match(body)
             if dopp_m:
                 char_name = _strip_markup(dopp_m.group(1))
-                actor_name = _strip_markup(dopp_m.group(2)) if dopp_m.group(2) else None
+                actor_name = _clean_actor_name(_strip_markup(dopp_m.group(2)) if dopp_m.group(2) else None)
                 target, label = _extract_first_wikilink(dopp_m.group(3))
                 if char_name and label:
                     credits.append(
@@ -382,6 +409,14 @@ def extract_work_dubbing_credits(page: RawWikipediaPage) -> WikipediaWorkCredits
             credits=(),
         )
 
+    named_ref_defs: dict[str, str] = {}
+    for m in NAMED_REF_DEF_RE.finditer(page.wikitext):
+        ref_name = (m.group(1) or m.group(2) or m.group(3) or "").strip().lower()
+        if ref_name:
+            named_ref_defs[ref_name] = m.group(4)
+
+    page_has_dubbing_catalog_link = bool(DUBBING_CATALOG_PAGE_RE.search(page.wikitext))
+
     for sec in sections:
         if PROPRIETARY_CATALOG_RE.search(sec):
             return WikipediaWorkCreditsBundle(
@@ -393,6 +428,31 @@ def extract_work_dubbing_credits(page: RawWikipediaPage) -> WikipediaWorkCredits
                 wikidata_qid=page.wikidata_qid,
                 credits=(),
                 skipped_reason="proprietary_catalog_ref_in_section",
+            )
+        for ref_use in NAMED_REF_USE_RE.finditer(sec):
+            ref_name = (ref_use.group(1) or ref_use.group(2) or ref_use.group(3) or "").strip().lower()
+            ref_body = named_ref_defs.get(ref_name, "")
+            if ref_body and PROPRIETARY_CATALOG_RE.search(ref_body):
+                return WikipediaWorkCreditsBundle(
+                    wiki_lang=page.wiki_lang,
+                    page_id=page.page_id,
+                    revision_id=page.revision_id,
+                    page_title=page.page_title,
+                    page_url=page.page_url,
+                    wikidata_qid=page.wikidata_qid,
+                    credits=(),
+                    skipped_reason="proprietary_catalog_ref_in_section",
+                )
+        if page_has_dubbing_catalog_link and not REF_BLOCK_RE.search(sec):
+            return WikipediaWorkCreditsBundle(
+                wiki_lang=page.wiki_lang,
+                page_id=page.page_id,
+                revision_id=page.revision_id,
+                page_title=page.page_title,
+                page_url=page.page_url,
+                wikidata_qid=page.wikidata_qid,
+                credits=(),
+                skipped_reason="proprietary_catalog_page_without_section_ref",
             )
 
     deduped: list[ExtractedWorkCredit] = []
@@ -528,6 +588,18 @@ def load_wikipedia_work_credits(
             ).fetchall()
         }
 
+        actor_buckets: dict[str, set[int]] = defaultdict(set)
+        for row in cur.execute("SELECT id, display_name FROM public.original_actors").fetchall():
+            key = str(row["display_name"]).strip().lower()
+            if key:
+                actor_buckets[key].add(int(row["id"]))
+        original_actor_by_name: dict[str, int] = {
+            k: next(iter(ids)) for k, ids in actor_buckets.items() if len(ids) == 1
+        }
+        ambiguous_actor_names: set[str] = {
+            k for k, ids in actor_buckets.items() if len(ids) > 1
+        }
+
         for bundle in bundles:
             if bundle.skipped_reason is not None:
                 result.works_skipped_compliance += 1
@@ -540,7 +612,8 @@ def load_wikipedia_work_credits(
 
             result.works_processed += 1
             source_type = "itwiki" if bundle.wiki_lang == "it" else "wikipedia"
-            rev_url = f"{bundle.page_url}?oldid={bundle.revision_id}"
+            rev_sep = "&" if "?" in bundle.page_url else "?"
+            rev_url = f"{bundle.page_url}{rev_sep}oldid={bundle.revision_id}"
             provider = f"{bundle.wiki_lang}wiki"
 
             # Find or create dubbing_edition for (media_source_id, lang_code).
@@ -635,6 +708,42 @@ def load_wikipedia_work_credits(
                             run_id=run_id,
                         )
 
+                original_actor_id: int | None = None
+                if cr.original_actor_name and cr.role_type == "voice":
+                    akey = cr.original_actor_name.strip().lower()
+                    if akey and akey not in ambiguous_actor_names:
+                        original_actor_id = original_actor_by_name.get(akey)
+                        if original_actor_id is None:
+                            oa_row = cur.execute(
+                                """
+                                INSERT INTO public.original_actors (
+                                    display_name, sort_name, primary_source, last_seen_at
+                                )
+                                VALUES (%s, %s, %s, %s)
+                                RETURNING id
+                                """,
+                                (
+                                    cr.original_actor_name,
+                                    cr.original_actor_name,
+                                    source_type,
+                                    run_ts,
+                                ),
+                            ).fetchone()
+                            assert oa_row is not None
+                            original_actor_id = int(oa_row["id"])
+                            original_actor_by_name[akey] = original_actor_id
+                            result.original_actors_inserted += 1
+                            result.provenance_inserted += _record_wiki_provenance(
+                                cur,
+                                entity_table="original_actors",
+                                entity_id=original_actor_id,
+                                source_type=source_type,
+                                source_lang=bundle.wiki_lang,
+                                source_url=rev_url,
+                                revision_id=bundle.revision_id,
+                                run_id=run_id,
+                            )
+
                 existing_credit = cur.execute(
                     """
                     SELECT id
@@ -643,12 +752,11 @@ def load_wikipedia_work_credits(
                       AND speaker_id = %s
                       AND role_type = %s
                       AND COALESCE(character_id, -1) = COALESCE(%s, -1)
-                      AND COALESCE(original_actor_id, -1) = -1
-                      AND COALESCE(lower(btrim(original_actor_name)), '') = COALESCE(lower(btrim(%s)), '')
+                      AND COALESCE(original_actor_id, -1) = COALESCE(%s, -1)
                       AND COALESCE(episode_id, -1) = -1
                       AND COALESCE(lower(btrim(episode_range)), '') = ''
                     """,
-                    (edition_id, speaker_id, cr.role_type, character_id, cr.original_actor_name),
+                    (edition_id, speaker_id, cr.role_type, character_id, original_actor_id),
                 ).fetchone()
 
                 if existing_credit is None:
@@ -658,8 +766,8 @@ def load_wikipedia_work_credits(
                             dubbing_edition_id,
                             speaker_id,
                             character_id,
+                            original_actor_id,
                             role_type,
-                            original_actor_name,
                             source,
                             last_seen_at
                         )
@@ -670,8 +778,8 @@ def load_wikipedia_work_credits(
                             edition_id,
                             speaker_id,
                             character_id,
+                            original_actor_id,
                             cr.role_type,
-                            cr.original_actor_name,
                             source_type,
                             run_ts,
                         ),

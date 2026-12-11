@@ -93,8 +93,6 @@ package "public schema (core dubbing model)" {
     * public_id : TEXT <<UK, generated>>
     --
     * media_source_id : BIGINT <<FK, UK>>
-    studio_id : BIGINT <<FK>>
-    studio_credited_as : TEXT
     * lang_code : TEXT <<UK>>
     region_code : TEXT <<UK>>
     * edition_type : TEXT <<UK>>
@@ -118,6 +116,7 @@ package "public schema (core dubbing model)" {
     * studio_id : BIGINT <<FK, UK>>
     * role_type : TEXT <<UK>>
     credited_as : TEXT
+    * is_primary : BOOLEAN
     notes : TEXT
     --
     * source : TEXT
@@ -241,8 +240,6 @@ package "public schema (core dubbing model)" {
     * role_type : TEXT <<UK>>
     credited_as : TEXT
     original_actor_id : BIGINT <<FK, UK>>
-    original_actor_name : TEXT <<UK>>
-    original_actor_qid : TEXT
     episode_id : BIGINT <<FK, UK>>
     episode_range : TEXT <<UK>>
     is_main_cast : BOOLEAN
@@ -260,7 +257,6 @@ package "public schema (core dubbing model)" {
 
 media_sources |o--o{ media_sources : "parent_media_id (optional)"
 media_sources ||--o{ dubbing_editions : "editions"
-studios |o--o{ dubbing_editions : "studio_id (optional)"
 studios ||--o{ studio_aliases : "aliases"
 studios ||--o{ studio_relationships : "studio_id (source)"
 studios ||--o{ studio_relationships : "related_studio_id (target)"
@@ -298,6 +294,14 @@ note bottom of dubbing_editions
   COALESCE(lower(btrim(edition_label)), '')).
   region_code supports ISO 3166-1 alpha-2 (e.g. ES) or
   UN M.49 3-digit macro-regions (e.g. 419).
+  Primary studio projection exposed via view
+  public.v_dubbing_editions_primary_studio.
+end note
+
+note bottom of dubbing_edition_studios
+  uq_dubbing_edition_studios_role UNIQUE (dubbing_edition_id, studio_id, role_type).
+  Partial unique index uq_dubbing_edition_studios_primary enforces
+  at most one is_primary = TRUE per dubbing_edition_id.
 end note
 
 note bottom of character_aliases
@@ -329,7 +333,8 @@ note bottom of dubbing_credits
   <<UK>> columns form NULL-safe functional unique index
   uq_dubbing_credits_natural (dubbing_edition_id, speaker_id, role_type,
   COALESCE(character_id, -1), COALESCE(original_actor_id, -1),
-  COALESCE(lower(btrim(original_actor_name)), ''),
   COALESCE(episode_id, -1), COALESCE(lower(btrim(episode_range)), '')).
+  Triggers enforce media_episodes.media_source_id = dubbing_editions.media_source_id
+  whenever episode_id IS NOT NULL.
 end note
 @enduml

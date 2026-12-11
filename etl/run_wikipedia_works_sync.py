@@ -19,7 +19,8 @@ from etl.export_attribution import build_attribution_markdown
 from etl.run_wikidata_sync import create_etl_run, finish_etl_run
 from etl.wikidata.extract import fetch_sparql_bindings
 from etl.wikidata.transform import parse_qid
-from etl.wikipedia.extract import RawWikipediaPage, fetch_pages_batch
+from etl.wikipedia.extract import RawWikipediaPage, fetch_pages_batch, save_raw_pages
+from etl.wikipedia.transform import detect_compliance_flags
 from etl.wikipedia.works import (
     WikipediaWorkCreditsBundle,
     WikipediaWorksLoadResult,
@@ -158,14 +159,27 @@ def run_wikipedia_works_sync(
                 load=WikipediaWorksLoadResult(works_skipped_compliance=skipped),
             )
 
+        flags_by_page_id: dict[int, tuple[str, ...]] = {}
+        for page, bundle in zip(raw_pages, bundles):
+            page_flags = list(detect_compliance_flags(page.wikitext, page.wiki_lang))
+            if bundle.skipped_reason and bundle.skipped_reason not in page_flags:
+                page_flags.append(bundle.skipped_reason)
+            flags_by_page_id[page.page_id] = tuple(page_flags)
+
         with transaction() as conn:
+            save_raw_pages(conn, run_id, raw_pages, flags_by_page_id)
             load_res = load_wikipedia_work_credits(conn, bundles, run_id=run_id)
             finish_etl_run(
                 conn,
                 run_id,
                 status="succeeded",
                 rows_extracted=credits_extracted,
-                rows_inserted=load_res.credits_inserted + load_res.editions_inserted + load_res.characters_inserted,
+                rows_inserted=(
+                    load_res.credits_inserted
+                    + load_res.editions_inserted
+                    + load_res.characters_inserted
+                    + load_res.original_actors_inserted
+                ),
                 rows_updated=0,
                 rows_discarded=load_res.credits_unmatched_speaker,
             )
@@ -179,7 +193,7 @@ def run_wikipedia_works_sync(
         logger.info(
             "Wikipedia works sync run_id=%d succeeded: targeted=%d fetched=%d "
             "processed=%d skipped_compliance=%d credits_extracted=%d "
-            "editions(+%d) chars(+%d) credits(+%d) unmatched_speaker=%d prov(+%d)",
+            "editions(+%d) chars(+%d) actors(+%d) credits(+%d) unmatched_speaker=%d prov(+%d)",
             run_id,
             works_targeted,
             pages_fetched,
@@ -188,6 +202,7 @@ def run_wikipedia_works_sync(
             credits_extracted,
             load_res.editions_inserted,
             load_res.characters_inserted,
+            load_res.original_actors_inserted,
             load_res.credits_inserted,
             load_res.credits_unmatched_speaker,
             load_res.provenance_inserted,
@@ -247,7 +262,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"targeted={summary.works_targeted} fetched={summary.pages_fetched} "
         f"processed={summary.load.works_processed} skipped={summary.load.works_skipped_compliance} "
         f"extracted={summary.credits_extracted} credits_ins={summary.load.credits_inserted} "
-        f"chars_ins={summary.load.characters_inserted} ed_ins={summary.load.editions_inserted} "
+        f"chars_ins={summary.load.characters_inserted} actors_ins={summary.load.original_actors_inserted} "
+        f"ed_ins={summary.load.editions_inserted} "
         f"unmatched={summary.load.credits_unmatched_speaker} prov_ins={summary.load.provenance_inserted}"
     )
     return 0

@@ -340,3 +340,25 @@ IDDb already stores over 7,000 MusicBrainz artist UUIDs (`P434`) in `public.spea
 ### Consequences
 
 IDDb leverages MusicBrainz Core `CC0-1.0` metadata to improve international `sort_name` coverage, life-span dates, and aliases with zero risk of `CC BY-NC-SA` Supplementary Data contamination.
+
+## ADR-016: Full 3NF Normalization of Editions and Credits, Primary Studio Flag, and Diamond Integrity Triggers
+
+### Context
+
+Following migrations `008` through `013`, three structural compromises remained in the core dubbing schema prior to large-scale credit ingestion:
+
+1. **Inter-table redundancy on edition studios:** `public.dubbing_editions` retained legacy `studio_id` (`008`) and `studio_credited_as` (`009`) columns alongside the normalized `N:M` bridge `public.dubbing_edition_studios` (`012`), creating a split-brain update risk where the two tables could diverge.
+2. **Transitional 3NF violation on `public.dubbing_credits`:** Legacy free-text `original_actor_name` and `original_actor_qid` columns (`008`) coexisted with the normalized `original_actor_id` foreign key (`013`), introducing a transitive functional dependency (`id -> original_actor_id -> display_name, wikidata_qid`).
+3. **Unchecked foreign-key diamond on episode-scoped credits:** `public.dubbing_credits` references both `public.dubbing_editions` and `public.media_episodes`, each carrying a `media_source_id`, without a database-level guard preventing a credit from linking an edition of Work A to an episode of Work B.
+
+### Decision
+
+`sql/migrations/014_normalize_editions_and_credits.sql` resolves all three issues cleanly before large-scale population:
+
+- **Single source of truth for edition studios:** Adds `is_primary BOOLEAN NOT NULL DEFAULT FALSE` and the partial unique index `uq_dubbing_edition_studios_primary` (`ON public.dubbing_edition_studios (dubbing_edition_id) WHERE is_primary IS TRUE`) to guarantee at most one primary studio per edition. Backfills any existing `dubbing_editions.(studio_id, studio_credited_as)` rows into `dubbing_edition_studios`, drops `studio_id`, `studio_credited_as`, `fk_dubbing_editions_studio`, `chk_dubbing_editions_studio_credited_as_not_blank`, and `idx_dubbing_editions_studio` from `public.dubbing_editions`, and exposes the read-only convenience view `public.v_dubbing_editions_primary_studio` for zero-redundancy single-query lookups.
+- **Full 3NF on `public.dubbing_credits`:** Backfills any legacy `original_actor_name`/`original_actor_qid` values into `public.original_actors`, drops both legacy columns (plus `idx_dubbing_credits_original_actor_qid` and their `CHECK` constraints), and rebuilds `uq_dubbing_credits_natural` around `COALESCE(original_actor_id, -1)`. `etl/wikipedia/works.py` is updated to resolve/insert `public.original_actors` with `CC-BY-SA-4.0` provenance and link `original_actor_id`, while `etl/wikidata/dubbing.py` drops the legacy column filters.
+- **Trigger-enforced diamond integrity without breaking 3NF:** Instead of duplicating `media_source_id` into `public.dubbing_credits` for a composite foreign key (which would re-introduce a transitive 3NF violation), three `BEFORE` triggers (`trg_dubbing_credits_episode_media_match`, `trg_dubbing_editions_media_source_credit_guard`, and `trg_media_episodes_media_source_credit_guard`) enforce `media_episodes.media_source_id = dubbing_editions.media_source_id` across all `INSERT` and `UPDATE` paths, raising `ERRCODE '23514'` (`check_violation`) on mismatch.
+
+### Consequences
+
+All 22 tables in `public` satisfy 3NF (with `audit_log.changed_data` `JSONB` remaining an intentional polymorphic diff choice), edition-to-studio relationships have a single canonical home with zero split-brain risk, and episode-scoped dubbing credits are structurally guaranteed to belong to the same media work as their dubbing edition, reflected in [dubbing_er.puml](diagrams/dubbing_er.puml).
